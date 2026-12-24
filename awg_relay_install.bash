@@ -1,7 +1,9 @@
 #!/usr/bin/env bash
 # ==============================================================================
-#  单层加密 + BBR + 16MB UDP 缓冲
+# AmneziaWG (AWG) 双 VPS 极速透传一键部署脚本 v2.2 完美版
+# 特性: 单层加密 + BBR(fq) + 16MB UDP 缓冲 + MTU 可调(默认1380) + 网卡校验 + 重跑自动备份
 # 适用系统: Ubuntu 22.04/24.04/26.04, Debian 12/13 (需要 root 权限)
+# 架构: 本地设备 --(AWG)--> A 机(纯内核 UDP 转发，0 加密负担)--> B 机(AWG 落地)--> 互联网
 # ==============================================================================
 
 set -euo pipefail
@@ -95,11 +97,13 @@ net.core.rmem_max = 16777216
 net.core.wmem_max = 16777216
 net.core.rmem_default = 262144
 net.core.wmem_default = 262144
+net.core.netdev_max_backlog = 16384
+net.ipv4.udp_rmem_min = 8192
+net.ipv4.udp_wmem_min = 8192
 EOF
-    # 移除旧实验文件，统一由 99-awg-relay.conf 管理
     rm -f /etc/sysctl.d/99-bbr-udp.conf
     sysctl --system >/dev/null
-    log_ok "已开启 IP 转发、BBR 拥塞控制与 16MB UDP 缓冲区 (${SYSCTL_FILE})"
+    log_ok "已开启 IP 转发、BBR(fq) 与 16MB UDP 缓冲区 (${SYSCTL_FILE})"
 }
 
 open_firewall_port() {
@@ -154,13 +158,13 @@ EOF
 }
 
 generate_obfs_params() {
-    AWG_JC="$(shuf -i 3-7 -n 1)"
+    AWG_JC="$(shuf -i 3-5 -n 1)"
     AWG_JMIN="$(shuf -i 40-60 -n 1)"
-    AWG_JMAX="$(shuf -i $((AWG_JMIN + 20))-120 -n 1)"
-    AWG_S1="$(shuf -i 15-150 -n 1)"
-    AWG_S2="$(shuf -i 15-150 -n 1)"
+    AWG_JMAX="$(shuf -i $((AWG_JMIN + 20))-100 -n 1)"
+    AWG_S1="$(shuf -i 15-80 -n 1)"
+    AWG_S2="$(shuf -i 15-80 -n 1)"
     while (( AWG_S1 + 56 == AWG_S2 )); do
-        AWG_S2="$(shuf -i 15-150 -n 1)"
+        AWG_S2="$(shuf -i 15-80 -n 1)"
     done
     local hs
     mapfile -t hs < <(shuf -i 100000000-2147483647 -n 4)
@@ -180,8 +184,17 @@ setup_relay_entry() {
         apt-get install -y iptables iproute2 curl
     fi
 
-    # 若此机曾部署过旧版双隧道，自动清理以免端口或规则冲突
+    # 若此机曾部署过旧版 AWG，先确认再清理
+    if [[ -f "${AWG_DIR}/awg0.conf" || -f "${AWG_DIR}/awg1.conf" ]]; then
+        read -rp "检测到本机已有 AWG 配置，继续将清理 awg0/awg1 配置。确认？[y/N]: " _ans
+        [[ "${_ans,,}" == "y" ]] || { log_info "已取消。"; return; }
+    fi
     systemctl disable --now awg-quick@awg0 awg-quick@awg1 2>/dev/null || true
+
+    # 先按旧配置清理旧转发规则，再写新配置，避免旧端口规则残留
+    if [[ -x "${RELAY_HELPER}" && -f "${RELAY_CONF}" ]]; then
+        "${RELAY_HELPER}" stop 2>/dev/null || true
+    fi
     systemctl stop awg-udp-relay 2>/dev/null || true
     rm -f "${AWG_DIR}/awg0.conf" "${AWG_DIR}/awg1.conf" 2>/dev/null || true
     rm -rf /etc/systemd/system/awg-quick@awg0.service.d 2>/dev/null || true
@@ -193,6 +206,10 @@ setup_relay_entry() {
 
     read -rp "A 机公网 IPv4（仅用于提示）[${default_a_ip}]: " a_ip
     a_ip="${a_ip:-${default_a_ip}}"
+    if ! validate_ipv4 "${a_ip}"; then
+        log_err "A 机 IPv4 格式无效：${a_ip}"
+        exit 1
+    fi
 
     read -rp "A 机对外监听 UDP 端口（手机连这个端口，推荐 51822 或 443）[51822]: " a_port
     a_port="${a_port:-51822}"
@@ -236,8 +253,10 @@ source "${CONF}"
 
 clear_rules() {
     while iptables -t nat -D PREROUTING -p udp --dport "${A_LISTEN_PORT}" -j DNAT --to-destination "${B_PUBLIC_IP}:${B_TARGET_PORT}" 2>/dev/null; do :; done
+    while iptables -t nat -D POSTROUTING -p udp -d "${B_PUBLIC_IP}" --dport "${B_TARGET_PORT}" -m conntrack --ctorigdstport "${A_LISTEN_PORT}" -j MASQUERADE 2>/dev/null; do :; done
     while iptables -t nat -D POSTROUTING -p udp -d "${B_PUBLIC_IP}" --dport "${B_TARGET_PORT}" -j MASQUERADE 2>/dev/null; do :; done
     while iptables -D FORWARD -p udp -d "${B_PUBLIC_IP}" --dport "${B_TARGET_PORT}" -j ACCEPT 2>/dev/null; do :; done
+    while iptables -D FORWARD -p udp -s "${B_PUBLIC_IP}" --sport "${B_TARGET_PORT}" -m conntrack --ctstate RELATED,ESTABLISHED -j ACCEPT 2>/dev/null; do :; done
     while iptables -D FORWARD -p udp -s "${B_PUBLIC_IP}" --sport "${B_TARGET_PORT}" -j ACCEPT 2>/dev/null; do :; done
 }
 
@@ -245,9 +264,9 @@ case "${1:-start}" in
     start)
         clear_rules
         iptables -t nat -A PREROUTING -p udp --dport "${A_LISTEN_PORT}" -j DNAT --to-destination "${B_PUBLIC_IP}:${B_TARGET_PORT}"
-        iptables -t nat -A POSTROUTING -p udp -d "${B_PUBLIC_IP}" --dport "${B_TARGET_PORT}" -j MASQUERADE
+        iptables -t nat -A POSTROUTING -p udp -d "${B_PUBLIC_IP}" --dport "${B_TARGET_PORT}" -m conntrack --ctorigdstport "${A_LISTEN_PORT}" -j MASQUERADE
         iptables -I FORWARD 1 -p udp -d "${B_PUBLIC_IP}" --dport "${B_TARGET_PORT}" -j ACCEPT
-        iptables -I FORWARD 1 -p udp -s "${B_PUBLIC_IP}" --sport "${B_TARGET_PORT}" -j ACCEPT
+        iptables -I FORWARD 1 -p udp -s "${B_PUBLIC_IP}" --sport "${B_TARGET_PORT}" -m conntrack --ctstate RELATED,ESTABLISHED -j ACCEPT
         ;;
     stop)
         clear_rules
@@ -297,14 +316,14 @@ setup_exit_node() {
     configure_sysctl_tuning
     mkdir -p "${AWG_DIR}" "${CLIENT_DIR}"
 
-    local default_b_ip default_iface iface b_port ep_ip ep_port raw_subnet subnet_prefix
+    local default_b_ip default_iface iface b_port ep_ip ep_port raw_subnet subnet_prefix mtu
     default_b_ip="$(get_public_ip)"
     default_iface="$(get_default_iface)"
 
     read -rp "B 机公网网卡名 [${default_iface}]: " iface
     iface="${iface:-${default_iface}}"
-    if [[ -z "${iface}" ]]; then
-        log_err "公网网卡名不能为空。"
+    if [[ -z "${iface}" ]] || ! ip link show dev "${iface}" >/dev/null 2>&1; then
+        log_err "公网网卡不存在：${iface}（请直接回车使用默认值 ${default_iface}）"
         exit 1
     fi
 
@@ -340,6 +359,24 @@ setup_exit_node() {
         exit 1
     fi
 
+    read -rp "隧道 MTU（默认 1380；若个别网页打不开可改为 1280）[1380]: " mtu
+    mtu="${mtu:-1380}"
+    if [[ ! "${mtu}" =~ ^[0-9]+$ ]] || (( mtu < 576 || mtu > 1500 )); then
+        log_err "MTU 无效：${mtu}（范围 576-1500）"
+        exit 1
+    fi
+
+    # 重跑部署会更换全部密钥：先确认并自动备份旧配置
+    if [[ -f "${AWG_DIR}/awg0.conf" ]]; then
+        read -rp "检测到已有 B 机配置，继续将更换全部密钥、旧客户端失效。确认？[y/N]: " _ans
+        [[ "${_ans,,}" == "y" ]] || { log_info "已取消。"; return; }
+        local _bak="/root/awg-backup-$(date +%Y%m%d%H%M%S)"
+        mkdir -p "${_bak}"
+        cp -a "${AWG_DIR}/awg0.conf" "${META_FILE}" "${_bak}/" 2>/dev/null || true
+        cp -a "${CLIENT_DIR}" "${_bak}/clients" 2>/dev/null || true
+        log_ok "旧配置已备份到 ${_bak}"
+    fi
+
     systemctl stop awg-quick@awg0 2>/dev/null || true
 
     generate_obfs_params
@@ -350,12 +387,13 @@ setup_exit_node() {
     c1_priv="$(awg genkey)"
     c1_pub="$(printf '%s' "${c1_priv}" | awg pubkey)"
 
+    # 注意：\$_net 已正确转义，确保写入配置文件时保留字面量 $_net 供 awg-quick 执行
     cat << EOF > "${AWG_DIR}/awg0.conf"
 [Interface]
 PrivateKey = ${b_priv}
 Address = ${subnet_prefix}.1/24
 ListenPort = ${b_port}
-MTU = 1280
+MTU = ${mtu}
 Jc = ${AWG_JC}
 Jmin = ${AWG_JMIN}
 Jmax = ${AWG_JMAX}
@@ -365,8 +403,8 @@ H1 = ${AWG_H1}
 H2 = ${AWG_H2}
 H3 = ${AWG_H3}
 H4 = ${AWG_H4}
-PostUp = iptables -I FORWARD 1 -i %i -j ACCEPT; iptables -I FORWARD 1 -o %i -j ACCEPT; iptables -t nat -A POSTROUTING -o ${iface} -j MASQUERADE; iptables -t mangle -I FORWARD 1 -o %i -p tcp --tcp-flags SYN,RST SYN -j TCPMSS --clamp-mss-to-pmtu
-PostDown = iptables -D FORWARD -i %i -j ACCEPT 2>/dev/null || true; iptables -D FORWARD -o %i -j ACCEPT 2>/dev/null || true; iptables -t nat -D POSTROUTING -o ${iface} -j MASQUERADE 2>/dev/null || true; iptables -t mangle -D FORWARD -o %i -p tcp --tcp-flags SYN,RST SYN -j TCPMSS --clamp-mss-to-pmtu 2>/dev/null || true
+PostUp = iptables -I FORWARD 1 -i %i -o ${iface} -s ${subnet_prefix}.0/24 -j ACCEPT; iptables -I FORWARD 1 -i ${iface} -o %i -d ${subnet_prefix}.0/24 -m conntrack --ctstate RELATED,ESTABLISHED -j ACCEPT; for _net in 10.0.0.0/8 172.16.0.0/12 192.168.0.0/16 169.254.0.0/16 127.0.0.0/8; do iptables -I FORWARD 1 -i %i -d \$_net -j DROP; done; iptables -I FORWARD 1 -i %i -d ${subnet_prefix}.1/32 -j ACCEPT; iptables -t nat -A POSTROUTING -s ${subnet_prefix}.0/24 -o ${iface} -j MASQUERADE; iptables -t mangle -I FORWARD 1 -i %i -p tcp --tcp-flags SYN,RST SYN -j TCPMSS --clamp-mss-to-pmtu; iptables -t mangle -I FORWARD 1 -o %i -p tcp --tcp-flags SYN,RST SYN -j TCPMSS --clamp-mss-to-pmtu
+PostDown = iptables -D FORWARD -i %i -o ${iface} -s ${subnet_prefix}.0/24 -j ACCEPT 2>/dev/null || true; iptables -D FORWARD -i ${iface} -o %i -d ${subnet_prefix}.0/24 -m conntrack --ctstate RELATED,ESTABLISHED -j ACCEPT 2>/dev/null || true; for _net in 10.0.0.0/8 172.16.0.0/12 192.168.0.0/16 169.254.0.0/16 127.0.0.0/8; do iptables -D FORWARD -i %i -d \$_net -j DROP 2>/dev/null || true; done; iptables -D FORWARD -i %i -d ${subnet_prefix}.1/32 -j ACCEPT 2>/dev/null || true; iptables -t nat -D POSTROUTING -s ${subnet_prefix}.0/24 -o ${iface} -j MASQUERADE 2>/dev/null || true; iptables -t mangle -D FORWARD -i %i -p tcp --tcp-flags SYN,RST SYN -j TCPMSS --clamp-mss-to-pmtu 2>/dev/null || true; iptables -t mangle -D FORWARD -o %i -p tcp --tcp-flags SYN,RST SYN -j TCPMSS --clamp-mss-to-pmtu 2>/dev/null || true
 
 [Peer]
 # client1
@@ -380,6 +418,7 @@ CLIENT_ENDPOINT_IP=${ep_ip}
 CLIENT_ENDPOINT_PORT=${ep_port}
 B_LISTEN_PORT=${b_port}
 B_SUBNET=${subnet_prefix}
+B_MTU=${mtu}
 B_PUB_KEY=${b_pub}
 AWG_JC=${AWG_JC}
 AWG_JMIN=${AWG_JMIN}
@@ -399,7 +438,7 @@ EOF
 PrivateKey = ${c1_priv}
 Address = ${subnet_prefix}.2/32
 DNS = 1.1.1.1, 8.8.8.8
-MTU = 1280
+MTU = ${mtu}
 Jc = ${AWG_JC}
 Jmin = ${AWG_JMIN}
 Jmax = ${AWG_JMAX}
@@ -418,7 +457,6 @@ PersistentKeepalive = 25
 EOF
     chmod 600 "${client_file}"
 
-    # 清理旧版双隧道遗留的对接文件（避免误用旧密钥）
     rm -f /root/awg-relay-for-A.conf
 
     open_firewall_port "${b_port}"
@@ -489,7 +527,7 @@ EOF
 PrivateKey = ${c_priv}
 Address = ${B_SUBNET}.${last_octet}/32
 DNS = 1.1.1.1, 8.8.8.8
-MTU = 1280
+MTU = ${B_MTU:-1380}
 Jc = ${AWG_JC}
 Jmin = ${AWG_JMIN}
 Jmax = ${AWG_JMAX}
@@ -571,7 +609,7 @@ show_status() {
     fi
 
     echo -e "\n${CYAN}=== 内核加速参数 ===${NC}"
-    sysctl net.ipv4.tcp_congestion_control net.core.rmem_max net.core.wmem_max 2>/dev/null || true
+    sysctl net.ipv4.tcp_congestion_control net.core.default_qdisc net.core.rmem_max net.core.wmem_max 2>/dev/null || true
 }
 
 # ==============================================================================
@@ -597,7 +635,7 @@ main_menu() {
     detect_os
 
     echo -e "${CYAN}========================================================${NC}"
-    echo -e "${CYAN}   AmneziaWG (AWG) 双 VPS 极速透传一键部署脚本 v2.0${NC}"
+    echo -e "${CYAN}   AmneziaWG (AWG) 双 VPS 极速透传一键部署脚本 v2.2${NC}"
     echo -e "${CYAN}========================================================${NC}"
     echo "  1) 部署 A 机（极速 UDP 透传中转 - 0 加密负担，秒装）"
     echo "  2) 部署 B 机（AWG 落地出口 + 自动生成客户端二维码）"
